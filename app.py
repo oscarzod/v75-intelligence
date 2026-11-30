@@ -964,7 +964,7 @@ async def api_signals():
 @app.get("/api/dashboard")
 async def api_dashboard():
 
-    result = await get_all_analysis()
+    result = get_all_analysis()
 
     candle_data = {}
 
