@@ -739,7 +739,10 @@ def get_all_analysis():
 
     assessment = build_market_assessment(analyses)
 
-    return analyses, assessment
+    return {
+        "analysis": analyses,
+        "assessment": assessment
+    }
     # ============================================================
 # PART 3: DERIV CONNECTION, API ENDPOINTS AND MOBILE DASHBOARD
 # ============================================================
@@ -861,7 +864,7 @@ async def market_stream():
                     state["price"] = price
                     state["last_tick_epoch"] = epoch
 
-                    update_candles(price, epoch)
+                    update_candles(epoch, price)
 
         except Exception as exc:
             state["connected"] = False
@@ -941,13 +944,13 @@ async def api_candles(timeframe: str):
 @app.get("/api/analysis")
 async def api_analysis():
 
-    return await get_all_analysis()
+    return get_all_analysis()
 
 
 @app.get("/api/signals")
 async def api_signals():
 
-    result = await get_all_analysis()
+    result = get_all_analysis()
 
     return {
         "symbol": state["symbol"],
