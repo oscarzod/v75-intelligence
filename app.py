@@ -60,24 +60,24 @@ state = {
 # DERIV RESPONSE HANDLING
 # ==================================================
 
-async def receive_response(ws, expected, timeout=40):
+async def receive_response(ws, expected=None):
+    """
+    Receive a Deriv WebSocket response.
+    If expected is supplied, wait for the matching response.
+    """
 
     while True:
-        raw = await asyncio.wait_for(
-            ws.recv(), timeout=timeout
-        )
+        raw = await ws.recv()
+        message = json.loads(raw)
 
-        msg = json.loads(raw)
+        if message.get("error"):
+            return message
 
-        if msg.get("error"):
-            raise RuntimeError(
-                msg["error"].get(
-                    "message", "Unknown Deriv API error"
-                )
-            )
+        if expected is None:
+            return message
 
-        if expected in msg:
-            return msg
+        if message.get("msg_type") == expected:
+            return message
 
 
 def find_v75_symbol(symbols):
