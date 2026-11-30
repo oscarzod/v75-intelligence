@@ -802,8 +802,8 @@ async def market_stream():
             ) as ws:
 
                 active_symbols_request = {
-                    "active_symbols": "brief",
-                    "product_type": "basic"
+                    "active_symbols": "brief"
+                    
                 }
 
                 await ws.send(json.dumps(active_symbols_request))
