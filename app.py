@@ -801,22 +801,23 @@ async def market_stream():
                 close_timeout=10
             ) as ws:
 
-                active_symbols_request = {
+                await ws.send(json.dumps({
                     "active_symbols": "brief"
-                    
-                }
+                }))
 
-                await ws.send(json.dumps(active_symbols_request))
                 symbols_response = await receive_response(ws)
 
                 if symbols_response.get("error"):
-                    raise RuntimeError(
-                        str(symbols_response["error"])
-                    )
+                    raise RuntimeError(str(symbols_response["error"]))
 
-                symbol = find_v75_symbol(
+                symbol_info = find_v75_symbol(
                     symbols_response.get("active_symbols", [])
                 )
+
+                if isinstance(symbol_info, dict):
+                    symbol = symbol_info.get("underlying_symbol")
+                else:
+                    symbol = symbol_info
 
                 if not symbol:
                     raise RuntimeError(
@@ -827,12 +828,10 @@ async def market_stream():
                 state["connected"] = True
                 state["last_error"] = None
 
-                logging.info("Selected Deriv symbol: %s", symbol)
+                logging.info("Selected symbol: %s", symbol)
 
-                # Load historical candles before live updates.
                 await download_candle_history(ws, symbol)
 
-                # Subscribe to live ticks.
                 await ws.send(json.dumps({
                     "ticks": symbol,
                     "subscribe": 1
