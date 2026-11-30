@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import logging
@@ -10,14 +9,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 
 # ==================================================
-# V75 INTELLIGENCE V2
-# Multi-timeframe candle and market structure engine
+# V75 INTELLIGENCE V3
+# Alerts-only market intelligence
 # ==================================================
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("V75_Intelligence")
 
-app = FastAPI(title="V75 Intelligence V2")
+app = FastAPI(title="V75 Intelligence V3")
 
 WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 EXPECTED_SYMBOL = "1HZ75V"
@@ -30,8 +29,9 @@ TIMEFRAMES = {
     "H4": 14400
 }
 
-MAX_CANDLES = 600
+MAX_CANDLES = 700
 HISTORY_COUNT = 500
+ATR_PERIOD = 14
 
 state = {
     "connected": False,
@@ -61,14 +61,19 @@ state = {
 # ==================================================
 
 async def receive_response(ws, expected, timeout=40):
+
     while True:
-        raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+        raw = await asyncio.wait_for(
+            ws.recv(), timeout=timeout
+        )
+
         msg = json.loads(raw)
 
         if msg.get("error"):
-            error = msg["error"]
             raise RuntimeError(
-                error.get("message", "Unknown Deriv API error")
+                msg["error"].get(
+                    "message", "Unknown Deriv API error"
+                )
             )
 
         if expected in msg:
@@ -76,6 +81,7 @@ async def receive_response(ws, expected, timeout=40):
 
 
 def find_v75_symbol(symbols):
+
     state["available_symbols"] = [
         {
             "name": (
@@ -123,7 +129,8 @@ def find_v75_symbol(symbols):
 # ==================================================
 
 def clean_candle(candle):
-    return {
+
+    result = {
         "epoch": int(candle["epoch"]),
         "open": float(candle["open"]),
         "high": float(candle["high"]),
@@ -131,29 +138,44 @@ def clean_candle(candle):
         "close": float(candle["close"])
     }
 
+    if not (
+        result["high"] >= max(
+            result["open"], result["close"], result["low"]
+        )
+        and result["low"] <= min(
+            result["open"], result["close"], result["high"]
+        )
+    ):
+        raise ValueError("Invalid OHLC candle")
+
+    return result
+
 
 def load_historical_candles(timeframe, candles):
+
     target = state["candles"][timeframe]
     target.clear()
 
+    unique = {}
+
     for candle in candles:
-        target.append(clean_candle(candle))
+        item = clean_candle(candle)
+        unique[item["epoch"]] = item
+
+    for epoch in sorted(unique)[-MAX_CANDLES:]:
+        target.append(unique[epoch])
 
     state["candle_history_loaded"][timeframe] = len(target)
     state["candle_history_errors"][timeframe] = None
 
     logger.info(
-        "%s: loaded %s historical candles",
+        "%s: loaded %s candles",
         timeframe,
         len(target)
     )
 
 
 def update_candles(epoch, price):
-    """
-    Add each live tick to the appropriate candle
-    for all five timeframes.
-    """
 
     epoch = int(epoch)
     price = float(price)
@@ -163,12 +185,18 @@ def update_candles(epoch, price):
         bucket = (epoch // seconds) * seconds
         candles = state["candles"][timeframe]
 
-        if candles and candles[-1]["epoch"] == bucket:
+        if candles and bucket == candles[-1]["epoch"]:
 
             candle = candles[-1]
 
-            candle["high"] = max(candle["high"], price)
-            candle["low"] = min(candle["low"], price)
+            candle["high"] = max(
+                candle["high"], price
+            )
+
+            candle["low"] = min(
+                candle["low"], price
+            )
+
             candle["close"] = price
 
         elif not candles or bucket > candles[-1]["epoch"]:
@@ -182,16 +210,34 @@ def update_candles(epoch, price):
             })
 
 
-# ==================================================
-# MARKET STRUCTURE ANALYSIS
+def candle_sets(timeframe):
+
+    seconds = TIMEFRAMES[timeframe]
+    now = int(time.time())
+
+    all_candles = list(
+        state["candles"][timeframe]
+    )
+
+    completed = [
+        c for c in all_candles
+        if c["epoch"] + seconds <= now
+    ]
+
+    forming = [
+        c for c in all_candles
+        if c["epoch"] + seconds > now
+    ]
+
+    return completed, forming
+    # ==================================================
+# MARKET STRUCTURE ENGINE
 # ==================================================
 
 def find_swing_points(candles, left=2, right=2):
+
     highs = []
     lows = []
-
-    if len(candles) < left + right + 5:
-        return highs, lows
 
     for i in range(left, len(candles) - right):
 
@@ -203,40 +249,129 @@ def find_swing_points(candles, left=2, right=2):
         )
 
         if all(
-            current["high"] > item["high"]
-            for item in surrounding
+            current["high"] > x["high"]
+            for x in surrounding
         ):
-            highs.append(current)
+            highs.append({
+                "index": i,
+                **current
+            })
 
         if all(
-            current["low"] < item["low"]
-            for item in surrounding
+            current["low"] < x["low"]
+            for x in surrounding
         ):
-            lows.append(current)
+            lows.append({
+                "index": i,
+                **current
+            })
 
     return highs, lows
 
 
+# ==================================================
+# ATR CALCULATION
+# ==================================================
+
+def calculate_atr(candles, period=ATR_PERIOD):
+
+    if len(candles) < period + 1:
+        return None
+
+    ranges = []
+
+    for i in range(1, len(candles)):
+
+        current = candles[i]
+        previous = candles[i-1]
+
+        true_range = max(
+            current["high"] - current["low"],
+            abs(current["high"] - previous["close"]),
+            abs(current["low"] - previous["close"])
+        )
+
+        ranges.append(true_range)
+
+    recent = ranges[-period:]
+
+    return sum(recent) / len(recent)
+
+
+# ==================================================
+# FAIR VALUE GAP DETECTION
+# ==================================================
+
+def detect_fvg(candles):
+
+    found = []
+
+    start = max(2, len(candles) - 30)
+
+    for i in range(start, len(candles)):
+
+        first = candles[i-2]
+        third = candles[i]
+
+        # Bullish FVG
+        if third["low"] > first["high"]:
+
+            found.append({
+                "direction": "Bullish",
+                "lower": first["high"],
+                "upper": third["low"],
+                "epoch": third["epoch"]
+            })
+
+        # Bearish FVG
+        elif third["high"] < first["low"]:
+
+            found.append({
+                "direction": "Bearish",
+                "lower": third["high"],
+                "upper": first["low"],
+                "epoch": third["epoch"]
+            })
+
+    return found[-1] if found else None
+
+
+# ==================================================
+# STRUCTURE ANALYSIS
+# ==================================================
+
 def analyze_structure(timeframe):
+
     seconds = TIMEFRAMES[timeframe]
-    all_candles = list(state["candles"][timeframe])
 
-    # Only completed candles are used for structure analysis.
-    now = int(time.time())
+    completed, forming = candle_sets(timeframe)
 
-    completed = [
-        candle for candle in all_candles
-        if candle["epoch"] + seconds <= now
-    ]
+    base = {
+        "timeframe": timeframe,
+        "completed_candles": len(completed),
+        "forming_candle": (
+            forming[-1] if forming else None
+        ),
+        "latest_completed_epoch": (
+            completed[-1]["epoch"] if completed else None
+        ),
+        "latest_completed_close": (
+            completed[-1]["close"] if completed else None
+        )
+    }
 
-    if len(completed) < 10:
+    if len(completed) < 30:
+
         return {
-            "timeframe": timeframe,
+            **base,
             "bias": "Insufficient data",
-            "event": "Waiting for more completed candles",
+            "event": "Waiting for more candles",
             "swing_high": None,
             "swing_low": None,
-            "completed_candles": len(completed)
+            "liquidity_sweep": None,
+            "fvg": None,
+            "atr": None,
+            "displacement": None
         }
 
     highs, lows = find_swing_points(completed)
@@ -245,11 +380,21 @@ def analyze_structure(timeframe):
 
     if len(highs) >= 2 and len(lows) >= 2:
 
-        higher_high = highs[-1]["high"] > highs[-2]["high"]
-        higher_low = lows[-1]["low"] > lows[-2]["low"]
+        higher_high = (
+            highs[-1]["high"] > highs[-2]["high"]
+        )
 
-        lower_high = highs[-1]["high"] < highs[-2]["high"]
-        lower_low = lows[-1]["low"] < lows[-2]["low"]
+        higher_low = (
+            lows[-1]["low"] > lows[-2]["low"]
+        )
+
+        lower_high = (
+            highs[-1]["high"] < highs[-2]["high"]
+        )
+
+        lower_low = (
+            lows[-1]["low"] < lows[-2]["low"]
+        )
 
         if higher_high and higher_low:
             bias = "Bullish"
@@ -257,256 +402,526 @@ def analyze_structure(timeframe):
         elif lower_high and lower_low:
             bias = "Bearish"
 
-    latest_close = completed[-1]["close"]
+    latest = completed[-1]
+    previous = completed[-2]
 
-    last_swing_high = (
-        highs[-1]["high"] if highs else None
-    )
-
-    last_swing_low = (
-        lows[-1]["low"] if lows else None
-    )
+    last_high = highs[-1] if highs else None
+    last_low = lows[-1] if lows else None
 
     event = "No confirmed structure break"
+    direction = None
 
+    # Confirmed bullish structure break
     if (
-        last_swing_high is not None
-        and latest_close > last_swing_high
+        last_high
+        and last_high["index"] < len(completed) - 1
+        and latest["close"] > last_high["high"]
+        and previous["close"] <= last_high["high"]
     ):
+
+        direction = "Bullish"
 
         if bias == "Bearish":
-            event = "Potential bullish CHoCH"
-        elif bias == "Bullish":
-            event = "Potential bullish BOS"
+            event = "Bullish CHoCH"
         else:
-            event = "Bullish break of swing high"
+            event = "Bullish BOS"
 
+    # Confirmed bearish structure break
     elif (
-        last_swing_low is not None
-        and latest_close < last_swing_low
+        last_low
+        and last_low["index"] < len(completed) - 1
+        and latest["close"] < last_low["low"]
+        and previous["close"] >= last_low["low"]
     ):
 
+        direction = "Bearish"
+
         if bias == "Bullish":
-            event = "Potential bearish CHoCH"
-        elif bias == "Bearish":
-            event = "Potential bearish BOS"
+            event = "Bearish CHoCH"
         else:
-            event = "Bearish break of swing low"
+            event = "Bearish BOS"
+
+    # ==================================================
+    # LIQUIDITY SWEEPS
+    # ==================================================
+
+    sweep = None
+
+    if (
+        last_high
+        and latest["high"] > last_high["high"]
+        and latest["close"] < last_high["high"]
+    ):
+
+        sweep = {
+            "direction": "Bearish",
+            "level": last_high["high"],
+            "description": (
+                "Price swept above swing high "
+                "and closed below it"
+            )
+        }
+
+    elif (
+        last_low
+        and latest["low"] < last_low["low"]
+        and latest["close"] > last_low["low"]
+    ):
+
+        sweep = {
+            "direction": "Bullish",
+            "level": last_low["low"],
+            "description": (
+                "Price swept below swing low "
+                "and closed above it"
+            )
+        }
+
+    # ==================================================
+    # DISPLACEMENT DETECTION
+    # ==================================================
+
+    atr = calculate_atr(completed)
+
+    candle_range = latest["high"] - latest["low"]
+
+    body = abs(
+        latest["close"] - latest["open"]
+    )
+
+    body_ratio = (
+        body / candle_range
+        if candle_range > 0 else 0
+    )
+
+    displacement = None
+
+    if (
+        atr
+        and body >= 1.2 * atr
+        and body_ratio >= 0.65
+    ):
+
+        displacement = {
+            "direction": (
+                "Bullish"
+                if latest["close"] > latest["open"]
+                else "Bearish"
+            ),
+            "body": round(body, 5),
+            "atr": round(atr, 5),
+            "body_to_range": round(body_ratio, 3)
+        }
+
+    # ==================================================
+    # FAIR VALUE GAP
+    # ==================================================
+
+    fvg = detect_fvg(completed)
 
     return {
-        "timeframe": timeframe,
+        **base,
+
         "bias": bias,
         "event": event,
-        "swing_high": last_swing_high,
-        "swing_low": last_swing_low,
-        "latest_close": latest_close,
-        "completed_candles": len(completed),
+        "event_direction": direction,
+
+        "swing_high": (
+            last_high["high"] if last_high else None
+        ),
+
+        "swing_high_epoch": (
+            last_high["epoch"] if last_high else None
+        ),
+
+        "swing_low": (
+            last_low["low"] if last_low else None
+        ),
+
+        "swing_low_epoch": (
+            last_low["epoch"] if last_low else None
+        ),
+
         "swing_high_count": len(highs),
-        "swing_low_count": len(lows)
+        "swing_low_count": len(lows),
+
+        "liquidity_sweep": sweep,
+        "fvg": fvg,
+
+        "atr": (
+            round(atr, 5) if atr is not None else None
+        ),
+
+        "displacement": displacement,
+
+        "latest_completed_candle": latest
     }
 
 
 # ==================================================
-# HISTORICAL CANDLE DOWNLOAD
+# MULTI-TIMEFRAME SIGNAL SCORING
 # ==================================================
 
+def build_market_assessment(analyses):
+
+    h4 = analyses["H4"]
+    h1 = analyses["H1"]
+    m15 = analyses["M15"]
+    m5 = analyses["M5"]
+    m1 = analyses["M1"]
+
+    # H4 and H1 must agree before a directional candidate exists.
+    candidate = None
+
+    if (
+        h4["bias"] in ("Bullish", "Bearish")
+        and h4["bias"] == h1["bias"]
+    ):
+        candidate = h4["bias"]
+
+    if candidate is None:
+
+        return {
+            "status": "WAIT",
+            "direction": None,
+            "score": 0,
+            "score_meaning": (
+                "Confluence points, not a win probability"
+            ),
+            "reason": (
+                "H4 and H1 are not aligned"
+            ),
+            "checks": []
+        }
+
+    score = 0
+    checks = []
+
+    def add_check(name, passed, points, detail):
+
+        nonlocal score
+
+        if passed:
+            score += points
+
+        checks.append({
+            "name": name,
+            "passed": bool(passed),
+            "points": points if passed else 0,
+            "maximum": points,
+            "detail": detail
+        })
+
+    add_check(
+        "H4 and H1 alignment",
+        True,
+        30,
+        f"Both timeframes are {candidate}"
+    )
+
+    add_check(
+        "M15 alignment",
+        m15["bias"] == candidate,
+        20,
+        f"M15 bias: {m15['bias']}"
+    )
+
+    add_check(
+        "M5 alignment",
+        m5["bias"] == candidate,
+        15,
+        f"M5 bias: {m5['bias']}"
+    )
+
+    add_check(
+        "M1 alignment",
+        m1["bias"] == candidate,
+        5,
+        f"M1 bias: {m1['bias']}"
+    )
+
+    sweep = next(
+        (
+            analyses[tf]["liquidity_sweep"]
+            for tf in ("M5", "M15")
+            if analyses[tf]["liquidity_sweep"]
+        ),
+        None
+    )
+
+    add_check(
+        "Liquidity sweep",
+        bool(
+            sweep and sweep["direction"] == candidate
+        ),
+        10,
+        (
+            sweep["description"]
+            if sweep else "No qualifying sweep"
+        )
+    )
+
+    displacement = next(
+        (
+            analyses[tf]["displacement"]
+            for tf in ("M5", "M15")
+            if analyses[tf]["displacement"]
+        ),
+        None
+    )
+
+    add_check(
+        "Displacement",
+        bool(
+            displacement
+            and displacement["direction"] == candidate
+        ),
+        10,
+        (
+            f"{displacement['direction']} displacement"
+            if displacement else "No qualifying displacement"
+        )
+    )
+
+    fvg = next(
+        (
+            analyses[tf]["fvg"]
+            for tf in ("M5", "M15")
+            if analyses[tf]["fvg"]
+        ),
+        None
+    )
+
+    add_check(
+        "Fair Value Gap",
+        bool(
+            fvg and fvg["direction"] == candidate
+        ),
+        10,
+        (
+            f"{fvg['direction']} FVG"
+            if fvg else "No qualifying FVG"
+        )
+    )
+
+    status = (
+        "WATCH"
+        if score >= 70 and m15["bias"] == candidate
+        else "WAIT"
+    )
+
+    return {
+        "status": status,
+        "direction": candidate,
+        "score": score,
+        "score_meaning": (
+            "Confluence points, not a win probability"
+        ),
+        "reason": (
+            "Conditions meet preliminary watch threshold"
+            if status == "WATCH"
+            else "Confluence is insufficient"
+        ),
+        "checks": checks,
+        "risk_note": (
+            "A WATCH is not an entry instruction. "
+            "Wait for a separate entry confirmation."
+        )
+    }
+
+
+def get_all_analysis():
+
+    analyses = {
+        tf: analyze_structure(tf)
+        for tf in TIMEFRAMES
+    }
+
+    assessment = build_market_assessment(analyses)
+
+    return analyses, assessment
+    # ============================================================
+# PART 3: DERIV CONNECTION, API ENDPOINTS AND MOBILE DASHBOARD
+# ============================================================
+
 async def download_candle_history(ws, symbol):
+    """Download historical candles for all configured timeframes."""
 
-    for timeframe, seconds in TIMEFRAMES.items():
-
-        state["message"] = f"Loading {timeframe} history..."
-
+    for timeframe, granularity in TIMEFRAMES.items():
         try:
-
             request = {
                 "ticks_history": symbol,
+                "adjust_start_time": 1,
                 "count": HISTORY_COUNT,
                 "end": "latest",
-                "style": "candles",
-                "granularity": seconds
+                "granularity": granularity,
+                "style": "candles"
             }
 
             await ws.send(json.dumps(request))
+            response = await receive_response(ws)
 
-            response = await receive_response(
-                ws, "candles"
-            )
+            if response.get("error"):
+                logging.error(
+                    "%s history error: %s",
+                    timeframe,
+                    response["error"]
+                )
+                continue
 
             candles = response.get("candles", [])
 
-            if not candles:
-                raise RuntimeError(
-                    f"No historical candles returned for {timeframe}"
+            if candles:
+                load_historical_candles(timeframe, candles)
+                logging.info(
+                    "%s: loaded %s historical candles",
+                    timeframe,
+                    len(candles)
                 )
 
-            load_historical_candles(timeframe, candles)
-
-        except Exception as error:
-
-            state["candle_history_errors"][timeframe] = str(error)
-
-            logger.exception(
-                "Could not load %s history",
-                timeframe
+        except Exception as exc:
+            logging.exception(
+                "Could not load %s history: %s",
+                timeframe,
+                exc
             )
 
 
-# ==================================================
-# LIVE DERIV CONNECTION
-# ==================================================
-
 async def market_stream():
-
-    delay = 3
+    """Maintain the Deriv public market-data connection."""
 
     while True:
-
         try:
-
-            state["connected"] = False
-            state["message"] = "Connecting to Deriv..."
-
-            logger.info("Connecting to Deriv")
+            logging.info("Connecting to Deriv...")
 
             async with websockets.connect(
                 WS_URL,
                 ping_interval=20,
                 ping_timeout=20,
-                close_timeout=10,
-                open_timeout=30
+                close_timeout=10
             ) as ws:
 
-                # Discover active symbols
-                await ws.send(json.dumps({
-                    "active_symbols": "full"
-                }))
+                active_symbols_request = {
+                    "active_symbols": "brief",
+                    "product_type": "basic"
+                }
 
-                response = await receive_response(
-                    ws, "active_symbols"
-                )
+                await ws.send(json.dumps(active_symbols_request))
+                symbols_response = await receive_response(ws)
 
-                selected = find_v75_symbol(
-                    response["active_symbols"]
-                )
-
-                if not selected:
+                if symbols_response.get("error"):
                     raise RuntimeError(
-                        "Volatility 75 (1s) was not found. "
-                        + json.dumps(state["available_symbols"])
+                        str(symbols_response["error"])
                     )
 
-                symbol = (
-                    selected.get("underlying_symbol")
-                    or selected.get("symbol")
+                symbol = find_v75_symbol(
+                    symbols_response.get("active_symbols", [])
                 )
 
-                symbol_name = (
-                    selected.get("underlying_symbol_name")
-                    or selected.get("display_name")
-                    or symbol
-                )
+                if not symbol:
+                    raise RuntimeError(
+                        "Volatility 75 (1s) symbol was not found."
+                    )
 
                 state["symbol"] = symbol
-                state["symbol_name"] = symbol_name
+                state["connected"] = True
+                state["last_error"] = None
 
-                logger.info(
-                    "Selected %s (%s)",
-                    symbol_name,
-                    symbol
-                )
+                logging.info("Selected Deriv symbol: %s", symbol)
 
-                # Download M1, M5, M15, H1 and H4 candles
+                # Load historical candles before live updates.
                 await download_candle_history(ws, symbol)
 
-                # Subscribe to live ticks
-                state["message"] = "Subscribing to live ticks..."
-
+                # Subscribe to live ticks.
                 await ws.send(json.dumps({
                     "ticks": symbol,
                     "subscribe": 1
                 }))
 
-                state["connected"] = True
-                state["message"] = "Live market streaming"
-                state["last_error"] = None
+                logging.info("Live tick subscription started.")
 
-                delay = 3
+                while True:
+                    raw = await ws.recv()
+                    message = json.loads(raw)
 
-                logger.info(
-                    "Live market stream established"
-                )
-
-                async for raw in ws:
-
-                    msg = json.loads(raw)
-
-                    if msg.get("error"):
-                        raise RuntimeError(
-                            msg["error"].get("message")
+                    if message.get("error"):
+                        logging.error(
+                            "Deriv stream error: %s",
+                            message["error"]
                         )
+                        continue
 
-                    tick = msg.get("tick")
+                    tick = message.get("tick")
 
-                    if tick:
+                    if not tick:
+                        continue
 
-                        epoch = int(tick["epoch"])
-                        price = float(tick["quote"])
+                    price = float(tick["quote"])
+                    epoch = int(tick["epoch"])
 
-                        state["price"] = price
-                        state["last_tick"] = epoch
-                        state["last_update"] = int(time.time())
+                    state["price"] = price
+                    state["last_tick_epoch"] = epoch
 
-                        update_candles(epoch, price)
+                    update_candles(price, epoch)
 
-        except Exception as error:
-
+        except Exception as exc:
             state["connected"] = False
-            state["last_error"] = str(error)
-            state["message"] = str(error)
+            state["last_error"] = str(exc)
 
-            logger.exception(
-                "Market connection error: %s",
-                error
-            )
+            logging.exception("Market stream disconnected.")
 
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 60)
+            await asyncio.sleep(5)
 
-
-# ==================================================
-# APPLICATION STARTUP
-# ==================================================
 
 @app.on_event("startup")
-async def start_collector():
+async def startup_event():
     asyncio.create_task(market_stream())
 
 
-# ==================================================
+# ============================================================
 # API ENDPOINTS
-# ==================================================
+# ============================================================
 
 @app.get("/api/status")
-async def status():
+async def api_status():
 
-    return JSONResponse({
+    now = int(time.time())
+    timeframe_status = {}
+
+    for timeframe, seconds in TIMEFRAMES.items():
+
+        candles = state["candles"].get(timeframe, [])
+
+        completed, forming = candle_sets(timeframe)
+
+        latest_epoch = (
+            candles[-1]["epoch"] if candles else None
+        )
+
+        timeframe_status[timeframe] = {
+            "stored": len(candles),
+            "completed": len(completed),
+            "forming": len(forming),
+            "latest_epoch": latest_epoch,
+            "latest_age_seconds": (
+                now - latest_epoch if latest_epoch else None
+            ),
+            "forming_candle": bool(forming)
+        }
+
+    return {
         "connected": state["connected"],
         "symbol": state["symbol"],
-        "symbol_name": state["symbol_name"],
         "price": state["price"],
-        "last_tick": state["last_tick"],
-        "last_update": state["last_update"],
-        "message": state["message"],
-        "last_error": state["last_error"],
-        "candle_history_loaded": state["candle_history_loaded"],
-        "candle_history_errors": state["candle_history_errors"]
-    })
+        "last_tick_epoch": state.get("last_tick_epoch"),
+        "last_error": state.get("last_error"),
+        "server_time": now,
+        "timeframes": timeframe_status
+    }
 
 
 @app.get("/api/candles/{timeframe}")
-async def get_candles(timeframe: str):
-
-    timeframe = timeframe.upper()
+async def api_candles(timeframe: str):
 
     if timeframe not in TIMEFRAMES:
         raise HTTPException(
@@ -514,259 +929,525 @@ async def get_candles(timeframe: str):
             detail="Unsupported timeframe"
         )
 
-    return JSONResponse({
+    completed, forming = candle_sets(timeframe)
+
+    return {
         "timeframe": timeframe,
-        "symbol": state["symbol"],
-        "candles": list(state["candles"][timeframe])[-100:]
-    })
+        "completed_candles": completed,
+        "forming_candles": forming,
+        "stored": len(state["candles"].get(timeframe, []))
+    }
 
 
 @app.get("/api/analysis")
-async def get_analysis():
+async def api_analysis():
 
-    analysis = {}
+    return await get_all_analysis()
 
-    for timeframe in TIMEFRAMES:
-        analysis[timeframe] = analyze_structure(timeframe)
 
-    return JSONResponse({
+@app.get("/api/signals")
+async def api_signals():
+
+    result = await get_all_analysis()
+
+    return {
         "symbol": state["symbol"],
         "price": state["price"],
-        "analysis": analysis
-    })
+        "assessment": result["assessment"],
+        "time": int(time.time()),
+        "execution_enabled": False,
+        "message": (
+            "Analysis only. No automatic trades are being placed."
+        )
+    }
 
 
 @app.get("/api/dashboard")
-async def get_dashboard():
+async def api_dashboard():
 
-    result = {}
+    result = await get_all_analysis()
+
+    candle_data = {}
 
     for timeframe in TIMEFRAMES:
 
-        result[timeframe] = {
-            "candles": list(
-                state["candles"][timeframe]
-            )[-20:],
-            "analysis": analyze_structure(timeframe)
+        completed, forming = candle_sets(timeframe)
+
+        candle_data[timeframe] = {
+            "completed": completed[-100:],
+            "forming": forming
         }
 
-    return JSONResponse({
-        "connected": state["connected"],
-        "symbol": state["symbol"],
-        "symbol_name": state["symbol_name"],
-        "price": state["price"],
-        "last_tick": state["last_tick"],
-        "last_update": state["last_update"],
-        "message": state["message"],
-        "timeframes": result
-    })
+    return {
+        "status": {
+            "connected": state["connected"],
+            "symbol": state["symbol"],
+            "price": state["price"],
+            "last_tick_epoch": state.get("last_tick_epoch"),
+            "last_error": state.get("last_error")
+        },
+        "assessment": result["assessment"],
+        "analysis": result["analysis"],
+        "candles": candle_data,
+        "server_time": int(time.time())
+    }
 
 
-# ==================================================
-# WEB DASHBOARD
-# ==================================================
+# ============================================================
+# MOBILE DASHBOARD
+# ============================================================
 
-@app.get("/", response_class=HTMLResponse)
-async def dashboard():
-
-    return """
+DASHBOARD_HTML = r"""
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>V75 Intelligence V2</title>
+<meta charset="UTF-8">
+<meta name="viewport"
+content="width=device-width, initial-scale=1.0">
+
+<title>V75 Trading Intelligence</title>
 
 <style>
+* {
+    box-sizing: border-box;
+}
+
 body {
-    font-family: Arial, sans-serif;
-    background: #101827;
-    color: white;
-    padding: 16px;
     margin: 0;
+    padding: 15px;
+    background: #10151f;
+    color: #edf2f7;
+    font-family: Arial, sans-serif;
 }
-h2 { margin-bottom: 5px; }
+
+.container {
+    max-width: 1100px;
+    margin: auto;
+}
+
+h1 {
+    font-size: 22px;
+    margin-bottom: 5px;
+}
+
 .subtitle {
-    color: #94a3b8;
-    margin-bottom: 20px;
+    color: #9ba9bc;
+    font-size: 13px;
+    margin-bottom: 18px;
 }
+
 .card {
-    background: #1e293b;
-    padding: 16px;
+    background: #1b2533;
+    border: 1px solid #2d3b4d;
     border-radius: 12px;
-    margin-bottom: 14px;
-    overflow: hidden;
+    padding: 15px;
+    margin-bottom: 13px;
 }
+
 .price {
-    font-size: 34px;
+    font-size: 30px;
+    font-weight: bold;
+    margin: 8px 0;
+}
+
+.status {
+    font-size: 13px;
+    margin-bottom: 10px;
+}
+
+.connected {
+    color: #39d98a;
+}
+
+.disconnected {
+    color: #ff6464;
+}
+
+.assessment {
+    font-size: 22px;
+    font-weight: bold;
+    margin: 8px 0;
+}
+
+.score {
+    font-size: 28px;
     font-weight: bold;
 }
-.green { color: #4ade80; }
-.red { color: #f87171; }
-.yellow { color: #facc15; }
-.muted { color: #94a3b8; }
+
 .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-    gap: 12px;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
 }
-.tf-title {
-    font-size: 20px;
+
+.tf {
+    background: #253246;
+    border-radius: 9px;
+    padding: 12px;
+    min-width: 0;
+}
+
+.tf h3 {
+    margin: 0 0 10px;
+    font-size: 16px;
+}
+
+.small {
+    font-size: 12px;
+    color: #aebbd0;
+    line-height: 1.7;
+}
+
+.value {
+    font-size: 14px;
     font-weight: bold;
 }
-.metric {
-    margin-top: 12px;
-    line-height: 1.7;
-    overflow-wrap: anywhere;
+
+.good {
+    color: #39d98a;
 }
+
+.bad {
+    color: #ff6464;
+}
+
+.warning {
+    color: #ffc857;
+}
+
+.section-title {
+    font-size: 16px;
+    margin: 0 0 12px;
+}
+
 table {
     width: 100%;
     border-collapse: collapse;
     font-size: 12px;
-    margin-top: 12px;
 }
+
 td, th {
-    padding: 7px 4px;
-    text-align: right;
-    border-bottom: 1px solid #334155;
-}
-td:first-child, th:first-child {
+    padding: 8px 5px;
     text-align: left;
+    border-bottom: 1px solid #344357;
+}
+
+.footer {
+    color: #8594a8;
+    font-size: 11px;
+    text-align: center;
+    padding: 15px;
+}
+
+@media (max-width: 420px) {
+    body {
+        padding: 10px;
+    }
+
+    .grid {
+        grid-template-columns: repeat(2, 1fr);
+    }
+
+    .price {
+        font-size: 25px;
+    }
 }
 </style>
 </head>
 
 <body>
 
-<h2>V75 Intelligence</h2>
-<div class="subtitle">Multi-Timeframe Market Analysis</div>
+<div class="container">
 
-<div class="card">
-    <div class="muted">Market</div>
-    <h3 id="symbol">Connecting...</h3>
-    <div class="muted">Live price</div>
-    <div class="price" id="price">--</div>
-    <h3 id="connection">Connecting...</h3>
-    <div id="message" class="muted"></div>
-    <div id="updated" class="muted"></div>
+<h1>V75 Trading Intelligence</h1>
+
+<div class="subtitle">
+Deriv Volatility 75 (1s) | Price Action Analysis
 </div>
 
-<h3>Market Structure</h3>
+<div class="card">
+
+<div id="connection" class="status">
+Connecting to market...
+</div>
+
+<div class="small">Current market price</div>
+<div id="price" class="price">Loading...</div>
+
+<div class="small">
+Symbol: <span id="symbol">--</span>
+</div>
+
+</div>
+
+
+<div class="card">
+
+<h2 class="section-title">Market Assessment</h2>
+
+<div id="assessment" class="assessment">
+WAIT
+</div>
+
+<div>
+Confluence score:
+<span id="score" class="score">--</span>/100
+</div>
+
+<p class="small" id="direction">
+Waiting for market analysis...
+</p>
+
+<p class="small" id="assessment-message"></p>
+
+</div>
+
+
+<div class="card">
+
+<h2 class="section-title">Multi-Timeframe Analysis</h2>
+
 <div class="grid" id="timeframes"></div>
 
-<div class="card">
-    <h3>Connection and Data Status</h3>
-    <div id="dataStatus" class="muted">Loading...</div>
 </div>
+
+
+<div class="card">
+
+<h2 class="section-title">Data Quality</h2>
+
+<div style="overflow-x:auto">
+
+<table>
+<thead>
+<tr>
+<th>TF</th>
+<th>Stored</th>
+<th>Completed</th>
+<th>Forming</th>
+<th>Age (sec)</th>
+</tr>
+</thead>
+
+<tbody id="data-quality"></tbody>
+</table>
+
+</div>
+
+</div>
+
+
+<div class="card">
+
+<h2 class="section-title">Trading Conditions</h2>
+
+<div id="conditions" class="small">
+Loading...
+</div>
+
+</div>
+
+
+<div class="footer">
+Analysis and alerts only. No automatic trade execution.
+<br>
+Refreshes automatically every 5 seconds.
+</div>
+
+</div>
+
 
 <script>
 
-const frames = ["M1", "M5", "M15", "H1", "H4"];
-
-function classForBias(bias) {
-    if (bias === "Bullish") return "green";
-    if (bias === "Bearish") return "red";
-    return "yellow";
+function safe(value, fallback="--") {
+    return value === null || value === undefined
+        ? fallback
+        : value;
 }
 
-async function refresh() {
+function colour(value) {
+
+    if (value === "BULLISH") return "good";
+    if (value === "BEARISH") return "bad";
+
+    return "warning";
+}
+
+function renderTimeframe(name, data) {
+
+    const bias = safe(data.bias);
+    const event = safe(data.event, "NONE");
+
+    const highs = data.swing_highs || [];
+    const lows = data.swing_lows || [];
+
+    const lastHigh = highs.length
+        ? highs[highs.length - 1].price
+        : "--";
+
+    const lastLow = lows.length
+        ? lows[lows.length - 1].price
+        : "--";
+
+    const sweep = data.liquidity_sweep || "NONE";
+    const displacement = data.displacement || false;
+
+    const fvg = data.fvg || [];
+
+    return `
+    <div class="tf">
+
+        <h3>${name}</h3>
+
+        <div class="small">Bias</div>
+        <div class="value ${colour(bias)}">${bias}</div>
+
+        <div class="small">Structure event</div>
+        <div class="value">${event}</div>
+
+        <div class="small">Last swing high</div>
+        <div class="value">${lastHigh}</div>
+
+        <div class="small">Last swing low</div>
+        <div class="value">${lastLow}</div>
+
+        <div class="small">Liquidity sweep</div>
+        <div class="value">${sweep}</div>
+
+        <div class="small">Displacement</div>
+        <div class="value">${displacement ? "YES" : "NO"}</div>
+
+        <div class="small">FVG detected</div>
+        <div class="value">${fvg.length ? "YES" : "NO"}</div>
+
+        <div class="small">ATR</div>
+        <div class="value">${safe(data.atr)}</div>
+
+    </div>
+    `;
+}
+
+async function refreshDashboard() {
 
     try {
 
         const response = await fetch("/api/dashboard");
         const data = await response.json();
 
-        document.getElementById("symbol").textContent =
-            data.symbol_name || "Discovering market...";
+        const status = data.status;
+
+        document.getElementById("connection").innerHTML =
+            status.connected
+            ? '<span class="connected">● CONNECTED</span>'
+            : '<span class="disconnected">● DISCONNECTED</span>';
 
         document.getElementById("price").textContent =
-            data.price ?? "--";
+            safe(status.price);
 
-        const connection = document.getElementById("connection");
+        document.getElementById("symbol").textContent =
+            safe(status.symbol);
 
-        connection.textContent =
-            data.connected ? "CONNECTED" : "DISCONNECTED";
+        const assessment = data.assessment || {};
 
-        connection.className =
-            data.connected ? "green" : "red";
+        document.getElementById("assessment").textContent =
+            safe(assessment.status, "WAIT");
 
-        document.getElementById("message").textContent =
-            data.message || "";
+        document.getElementById("score").textContent =
+            safe(assessment.score, 0);
 
-        document.getElementById("updated").textContent =
-            data.last_update
-            ? "Server update: " +
-              new Date(data.last_update * 1000).toLocaleTimeString()
-            : "";
+        document.getElementById("direction").textContent =
+            "Direction: " + safe(assessment.direction, "NEUTRAL");
 
-        let html = "";
+        document.getElementById("assessment-message").textContent =
+            safe(assessment.message, "Waiting for confirmation.");
 
-        for (const tf of frames) {
+        const analysis = data.analysis || {};
 
-            const item = data.timeframes[tf];
-            const a = item.analysis;
-            const candles = item.candles || [];
-            const latest = candles.length
-                ? candles[candles.length - 1]
-                : null;
+        let timeframeHTML = "";
 
-            html += `
-            <div class="card">
-                <div class="tf-title">${tf}</div>
+        for (const tf of ["H4", "H1", "M15", "M5", "M1"]) {
 
-                <div class="${classForBias(a.bias)}">
-                    <strong>${a.bias}</strong>
-                </div>
+            if (analysis[tf]) {
+                timeframeHTML += renderTimeframe(tf, analysis[tf]);
+            }
+        }
 
-                <div class="metric">
-                    <div><strong>Structure event:</strong></div>
-                    ${a.event}
+        document.getElementById("timeframes").innerHTML =
+            timeframeHTML || "Waiting for candles...";
 
-                    <div><strong>Swing high:</strong>
-                    ${a.swing_high ?? "--"}</div>
+        const quality = await fetch("/api/status");
+        const qualityData = await quality.json();
 
-                    <div><strong>Swing low:</strong>
-                    ${a.swing_low ?? "--"}</div>
+        let rows = "";
 
-                    <div><strong>Completed candles:</strong>
-                    ${a.completed_candles}</div>
-                </div>
+        for (const tf of ["M1", "M5", "M15", "H1", "H4"]) {
 
-                <div class="muted">Latest candle</div>
+            const item = qualityData.timeframes[tf];
 
-                ${latest ? `
-                <table>
-                    <tr><th>Open</th><th>High</th><th>Low</th><th>Close</th></tr>
-                    <tr>
-                        <td>${latest.open}</td>
-                        <td>${latest.high}</td>
-                        <td>${latest.low}</td>
-                        <td>${latest.close}</td>
-                    </tr>
-                </table>
-                ` : "Waiting for candles"}
+            rows += `
+            <tr>
+                <td>${tf}</td>
+                <td>${safe(item.stored, 0)}</td>
+                <td>${safe(item.completed, 0)}</td>
+                <td>${safe(item.forming, 0)}</td>
+                <td>${safe(item.latest_age_seconds)}</td>
+            </tr>
+            `;
+        }
+
+        document.getElementById("data-quality").innerHTML = rows;
+
+        const checks = assessment.checks || {};
+
+        let conditionHTML = "";
+
+        for (const [key, value] of Object.entries(checks)) {
+
+            conditionHTML += `
+            <div>
+                ${key}: <strong>${safe(value)}</strong>
             </div>
             `;
         }
 
-        document.getElementById("timeframes").innerHTML = html;
-
-        document.getElementById("dataStatus").textContent =
-            "Live tick: " + (data.last_tick ?? "--") +
-            " | All five timeframe feeds are being monitored.";
+        document.getElementById("conditions").innerHTML =
+            conditionHTML || "No conditions available.";
 
     } catch (error) {
 
-        document.getElementById("connection").textContent =
-            "Dashboard waiting for server";
+        document.getElementById("connection").innerHTML =
+            '<span class="disconnected">● DATA ERROR</span>';
 
+        console.error(error);
     }
 }
 
-refresh();
-setInterval(refresh, 5000);
+refreshDashboard();
+setInterval(refreshDashboard, 5000);
 
 </script>
 
 </body>
 </html>
 """
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard():
+
+    return DASHBOARD_HTML
+
+
+# ============================================================
+# LOCAL DEVELOPMENT ENTRY POINT
+# ============================================================
+
+if __name__ == "__main__":
+
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=8000
+    )
