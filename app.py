@@ -54,21 +54,30 @@ async def market_stream():
 
                 symbols = response["active_symbols"]
 
-                matches = [
-                    item for item in symbols
-                    if "volatility 75" in
-                    item.get("display_name", "").lower()
-                    and "1s" in
-                    item.get("display_name", "").lower()
-                ]
+  matches = [
+    item for item in symbols
+    if "volatility 75" in
+    item.get("underlying_symbol_name", "").lower()
+    and "(1s)" in
+    item.get("underlying_symbol_name", "").lower()
+]
 
-                if not matches:
-                    raise RuntimeError(
-                        "V75 (1s) symbol not found. "
-                        "Check active symbols."
-                    )
+if not matches:
+    available = [
+        {
+            "name": item.get("underlying_symbol_name"),
+            "symbol": item.get("underlying_symbol")
+        }
+        for item in symbols
+        if "volatility" in
+        item.get("underlying_symbol_name", "").lower()
+    ]
 
-                symbol = matches[0]["symbol"]
+    raise RuntimeError(
+        f"V75 (1s) not found. Available volatility symbols: {available}"
+    )
+
+symbol = matches[0]["underlying_symbol"]
                 state["symbol"] = symbol
 
                 state["message"] = "Loading historical ticks..."
