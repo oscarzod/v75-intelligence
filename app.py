@@ -2114,7 +2114,6 @@ def get_data_quality():
     }
 
 
-
 async def receive_response(ws, expected=None, timeout=20):
     # Requests are sequential before subscription.
     # Skip unrelated messages safely.
