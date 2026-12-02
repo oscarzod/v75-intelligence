@@ -2045,15 +2045,15 @@ def get_all_analysis():
     }
     
     def get_data_quality():
-    now = int(time.time())
-    received = state.get("last_tick_received_at")
+        now = int(time.time())
+        received = state.get("last_tick_received_at")
 
-    tick_age = (
+        tick_age = (
         round(time.time() - received, 2)
         if received else None
     )
 
-    result = {}
+        result = {}
 
     for tf, seconds in TIMEFRAMES.items():
         candles = list(state["candles"][tf])
