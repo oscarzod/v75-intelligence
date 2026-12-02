@@ -85,6 +85,41 @@ alert_events = deque(maxlen=1000)
 setup_outcomes = deque(maxlen=500)
 
 
+def emit_alert(strategy, alert_type, setup, price=None, details=None):
+    numeric_price = None
+
+    if price is not None:
+        try:
+            candidate = float(price)
+            if math.isfinite(candidate):
+                numeric_price = round(candidate, 5)
+        except (TypeError, ValueError):
+            numeric_price = None
+
+    event = {
+        "id": str(uuid4()),
+        "strategy": strategy.upper(),
+        "type": alert_type,
+        "setup_id": setup.get("setup_id"),
+        "direction": setup.get("direction"),
+        "time": int(time.time()),
+        "price": numeric_price,
+        "details": details or {},
+    }
+
+    alert_events.appendleft(event)
+
+    logger.info(
+        "V75 %s alert: %s %s",
+        strategy,
+        alert_type,
+        setup.get("direction"),
+    )
+
+    return event
+
+
+
 def clean_candle(candle):
     item = {
         "epoch": int(candle["epoch"]),
@@ -952,31 +987,7 @@ def analyze_structure(timeframe):
         "latest_completed_candle": latest,
     }
     
-    def emit_alert(strategy, alert_type, setup, price=None, details=None):
-        event = {
-            "id": str(uuid4()),
-            "strategy": strategy.upper(),
-            "type": alert_type,
-            "setup_id": setup.get("setup_id"),
-            "direction": setup.get("direction"),
-            "time": int(time.time()),
-            "price": (
-            round(float(price), 5)
-            if price is not None else None
-        ),
-        "details": details or {},
-    }
 
-    alert_events.appendleft(event)
-
-    logger.info(
-        "V75 %s alert: %s %s",
-        strategy,
-        alert_type,
-        setup.get("direction"),
-    )
-
-    return event
 
 
 def select_structural_trigger(analyses, timeframes):
