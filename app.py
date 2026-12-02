@@ -953,14 +953,14 @@ def analyze_structure(timeframe):
     }
     
     def emit_alert(strategy, alert_type, setup, price=None, details=None):
-    event = {
-        "id": str(uuid4()),
-        "strategy": strategy.upper(),
-        "type": alert_type,
-        "setup_id": setup.get("setup_id"),
-        "direction": setup.get("direction"),
-        "time": int(time.time()),
-        "price": (
+        event = {
+            "id": str(uuid4()),
+            "strategy": strategy.upper(),
+            "type": alert_type,
+            "setup_id": setup.get("setup_id"),
+            "direction": setup.get("direction"),
+            "time": int(time.time()),
+            "price": (
             round(float(price), 5)
             if price is not None else None
         ),
